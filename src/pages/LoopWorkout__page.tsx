@@ -6,11 +6,17 @@ import { LoopWorkoutConfig, WorkoutExerciseItem } from "../types";
 const LOCAL_STORAGE_KEY = "forgeos_loop_workout_config";
 const DEFAULT_MUSIC_URL = "https://youtu.be/nH3XHIgkN8w?si=FBPLwITFcAEimdTQ";
 const FIGHT_SOUND_URL = "/sound/drum_fight.mp3";
+const DEFAULT_SOUND_VOLUME = 0.25;
 
-const DEFAULT_CONFIG: LoopWorkoutConfig = {
+type ExtendedLoopWorkoutConfig = LoopWorkoutConfig & {
+  soundVolume?: number;
+};
+
+const DEFAULT_CONFIG: ExtendedLoopWorkoutConfig = {
   roundsCount: 4,
   restBetweenRoundsSec: 60,
   prepareSec: 60,
+  soundVolume: DEFAULT_SOUND_VOLUME,
   musicUrl: DEFAULT_MUSIC_URL,
   exercises: [
     { id: "1", name: "Махи гирей 16кг", workSec: 40, restSec: 20 },
@@ -32,10 +38,20 @@ const DEFAULT_CONFIG: LoopWorkoutConfig = {
 type WorkoutPhase = "idle" | "prepare" | "work" | "rest" | "round_rest" | "finished";
 
 const LoopWorkoutPage: React.FC = () => {
-  const [config, setConfig] = useState<LoopWorkoutConfig>(() => {
+  const [config, setConfig] = useState<ExtendedLoopWorkoutConfig>(() => {
     try {
       const saved = localStorage.getItem(LOCAL_STORAGE_KEY);
-      if (saved) return JSON.parse(saved);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        return {
+          ...DEFAULT_CONFIG,
+          ...parsed,
+          soundVolume:
+            typeof parsed.soundVolume === "number"
+              ? Math.min(1, Math.max(0, parsed.soundVolume))
+              : DEFAULT_SOUND_VOLUME,
+        };
+      }
     } catch {
       // fallback
     }
@@ -54,15 +70,26 @@ const LoopWorkoutPage: React.FC = () => {
   const timerRef = useRef<any>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
+  const currentVolume = config.soundVolume ?? DEFAULT_SOUND_VOLUME;
+
   // Инициализация аудиофайла drum_fight.mp3
   useEffect(() => {
     const audio = new Audio(FIGHT_SOUND_URL);
     audio.preload = "auto";
+    audio.volume = currentVolume;
     audioRef.current = audio;
   }, []);
 
+  // Синхронизация громкости при изменении ползунка
+  useEffect(() => {
+    if (audioRef.current) {
+      audioRef.current.volume = currentVolume;
+    }
+  }, [currentVolume]);
+
   const playFightSound = () => {
     if (audioRef.current) {
+      audioRef.current.volume = currentVolume;
       audioRef.current.currentTime = 0;
       audioRef.current.play().catch((err) => {
         console.warn("Автовоспроизведение звука заблокировано браузером:", err);
@@ -70,13 +97,24 @@ const LoopWorkoutPage: React.FC = () => {
     }
   };
 
-  const saveToLocalStorage = (newConfig: LoopWorkoutConfig) => {
+  const saveToLocalStorage = (newConfig: ExtendedLoopWorkoutConfig) => {
     setConfig(newConfig);
     try {
       localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(newConfig));
     } catch (e) {
       console.error("Ошибка сохранения в localStorage", e);
     }
+  };
+
+  const handleVolumeChange = (value: number) => {
+    const clamped = Math.min(1, Math.max(0, Number(value.toFixed(2))));
+    if (audioRef.current) {
+      audioRef.current.volume = clamped;
+    }
+    saveToLocalStorage({
+      ...config,
+      soundVolume: clamped,
+    });
   };
 
   // Запуск звука за 3 секунды до конца текущей фазы
@@ -227,6 +265,69 @@ const LoopWorkoutPage: React.FC = () => {
     setShowMusicEdit(false);
   };
 
+  const renderVolumeControl = (compact: boolean = false) => (
+    <div
+      style={{
+        display: "flex",
+        alignItems: "center",
+        gap: compact ? "8px" : "10px",
+        backgroundColor: "#11151d",
+        border: "1px solid #262f40",
+        padding: compact ? "6px 10px" : "8px 14px",
+        borderRadius: "6px",
+      }}
+    >
+      <span
+        style={{
+          fontSize: compact ? "14px" : "16px",
+          color: currentVolume === 0 ? "#64748b" : "#00ff15",
+          fontWeight: "bold",
+          userSelect: "none",
+        }}
+      >
+        {currentVolume === 0 ? "🔇" : currentVolume < 0.4 ? "🔉" : "🔊"}
+      </span>
+
+      <span
+        style={{
+          fontSize: compact ? "13px" : "14px",
+          color: "#94a3b8",
+          fontWeight: "bold",
+          whiteSpace: "nowrap",
+        }}
+      >
+        ЗВУК:
+      </span>
+
+      <input
+        type="range"
+        min={0}
+        max={1}
+        step={0.01}
+        value={currentVolume}
+        onChange={(e) => handleVolumeChange(parseFloat(e.target.value))}
+        aria-label="Громкость звукового сигнала"
+        style={{
+          width: compact ? "84px" : "110px",
+          accentColor: "#00ff15",
+          cursor: "pointer",
+        }}
+      />
+
+      <span
+        style={{
+          fontSize: compact ? "13px" : "14px",
+          color: "#e2e8f0",
+          fontWeight: "bold",
+          minWidth: "38px",
+          textAlign: "right",
+        }}
+      >
+        {Math.round(currentVolume * 100)}%
+      </span>
+    </div>
+  );
+
   const currentExercise = config.exercises[currentExerciseIndex];
 
   // --------------------------------------------------------------------------
@@ -288,6 +389,8 @@ const LoopWorkoutPage: React.FC = () => {
             alignItems: "center",
             borderBottom: "2px solid #1a202c",
             paddingBottom: "16px",
+            flexWrap: "wrap",
+            gap: "12px",
           }}
         >
           <div style={{ display: "flex", alignItems: "center", gap: "16px" }}>
@@ -312,7 +415,9 @@ const LoopWorkoutPage: React.FC = () => {
             </span>
           </div>
 
-          <div style={{ display: "flex", gap: "12px" }}>
+          <div style={{ display: "flex", gap: "12px", alignItems: "center", flexWrap: "wrap" }}>
+            {renderVolumeControl(false)}
+
             <a
               href={config.musicUrl || DEFAULT_MUSIC_URL}
               target="_blank"
@@ -538,7 +643,9 @@ const LoopWorkoutPage: React.FC = () => {
           </span>
         </div>
 
-        <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
+        <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
+          {renderVolumeControl(true)}
+
           <a
             href={config.musicUrl || DEFAULT_MUSIC_URL}
             target="_blank"
