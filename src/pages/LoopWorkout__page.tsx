@@ -1,5 +1,5 @@
 // src/pages/LoopWorkout__page.tsx
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { LoopWorkoutConfig, WorkoutExerciseItem } from "../types";
 
@@ -10,6 +10,7 @@ const DEFAULT_SOUND_VOLUME = 0.25;
 
 type ExtendedLoopWorkoutConfig = LoopWorkoutConfig & {
   soundVolume?: number;
+  startExerciseId?: string;
 };
 
 const DEFAULT_CONFIG: ExtendedLoopWorkoutConfig = {
@@ -18,6 +19,7 @@ const DEFAULT_CONFIG: ExtendedLoopWorkoutConfig = {
   prepareSec: 60,
   soundVolume: DEFAULT_SOUND_VOLUME,
   musicUrl: DEFAULT_MUSIC_URL,
+  startExerciseId: "1",
   exercises: [
     { id: "1", name: "Махи гирей 16кг", workSec: 40, restSec: 20 },
     { id: "2", name: "Отжимания от пола (ноги на кровати)", workSec: 40, restSec: 20 },
@@ -37,15 +39,36 @@ const DEFAULT_CONFIG: ExtendedLoopWorkoutConfig = {
 
 type WorkoutPhase = "idle" | "prepare" | "work" | "rest" | "round_rest" | "finished";
 
+const formatDuration = (totalSeconds: number): string => {
+  const safe = Math.max(0, Math.round(totalSeconds));
+  const hours = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+
+  if (hours > 0) {
+    return `${hours} ч ${mins} мин${secs > 0 ? ` ${secs} с` : ""}`;
+  }
+  return `${mins} мин${secs > 0 ? ` ${secs} с` : ""}`;
+};
+
 const LoopWorkoutPage: React.FC = () => {
   const [config, setConfig] = useState<ExtendedLoopWorkoutConfig>(() => {
     try {
       const saved = localStorage.getItem(LOCAL_STORAGE_KEY);
       if (saved) {
         const parsed = JSON.parse(saved);
+        const exercises: WorkoutExerciseItem[] = Array.isArray(parsed.exercises)
+          ? parsed.exercises
+          : DEFAULT_CONFIG.exercises;
+        const validStartId = exercises.some((e) => e.id === parsed.startExerciseId)
+          ? parsed.startExerciseId
+          : exercises[0]?.id;
+
         return {
           ...DEFAULT_CONFIG,
           ...parsed,
+          exercises,
+          startExerciseId: validStartId,
           soundVolume:
             typeof parsed.soundVolume === "number"
               ? Math.min(1, Math.max(0, parsed.soundVolume))
@@ -64,34 +87,100 @@ const LoopWorkoutPage: React.FC = () => {
   const [secondsLeft, setSecondsLeft] = useState<number>(0);
   const [isPaused, setIsPaused] = useState<boolean>(false);
 
+  // Снимок порядка упражнений на активную тренировку (с учетом револьверного сдвига)
+  const [activeExercises, setActiveExercises] = useState<WorkoutExerciseItem[]>(config.exercises);
+
   const [showMusicEdit, setShowMusicEdit] = useState<boolean>(false);
   const [musicInput, setMusicInput] = useState<string>(config.musicUrl || DEFAULT_MUSIC_URL);
 
   const timerRef = useRef<any>(null);
-  const audioRef = useRef<HTMLAudioElement | null>(null);
+
+  // Web Audio API refs (не перехватывает Audio Focus на телефоне и не ставит музыку на паузу)
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const audioBufferRef = useRef<AudioBuffer | null>(null);
+  const fallbackAudioRef = useRef<HTMLAudioElement | null>(null);
 
   const currentVolume = config.soundVolume ?? DEFAULT_SOUND_VOLUME;
 
-  // Инициализация аудиофайла drum_fight.mp3
+  // Загрузка и декодирование drum_fight.mp3 в Web Audio API
   useEffect(() => {
-    const audio = new Audio(FIGHT_SOUND_URL);
-    audio.preload = "auto";
-    audio.volume = currentVolume;
-    audioRef.current = audio;
+    let isMounted = true;
+
+    const fallback = new Audio(FIGHT_SOUND_URL);
+    fallback.preload = "auto";
+    fallback.volume = currentVolume;
+    fallbackAudioRef.current = fallback;
+
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (AudioCtx) {
+      const ctx = new AudioCtx();
+      audioCtxRef.current = ctx;
+
+      fetch(FIGHT_SOUND_URL)
+        .then((res) => res.arrayBuffer())
+        .then((arrayBuffer) => ctx.decodeAudioData(arrayBuffer))
+        .then((decodedBuffer) => {
+          if (isMounted) {
+            audioBufferRef.current = decodedBuffer;
+          }
+        })
+        .catch((err) => {
+          console.warn("Не удалось декодировать звук через Web Audio API, используется fallback:", err);
+        });
+    }
+
+    return () => {
+      isMounted = false;
+      if (audioCtxRef.current && audioCtxRef.current.state !== "closed") {
+        audioCtxRef.current.close().catch(() => {});
+      }
+    };
   }, []);
 
-  // Синхронизация громкости при изменении ползунка
+  // Синхронизация громкости для fallback-плеерa
   useEffect(() => {
-    if (audioRef.current) {
-      audioRef.current.volume = currentVolume;
+    if (fallbackAudioRef.current) {
+      fallbackAudioRef.current.volume = currentVolume;
     }
   }, [currentVolume]);
 
+  const unlockAudioContext = () => {
+    if (audioCtxRef.current && audioCtxRef.current.state === "suspended") {
+      audioCtxRef.current.resume().catch(() => {});
+    }
+  };
+
   const playFightSound = () => {
-    if (audioRef.current) {
-      audioRef.current.volume = currentVolume;
-      audioRef.current.currentTime = 0;
-      audioRef.current.play().catch((err) => {
+    if (currentVolume <= 0) return;
+
+    const ctx = audioCtxRef.current;
+    const buffer = audioBufferRef.current;
+
+    // Основной путь: Web Audio API (играет поверх фоновой музыки без паузы)
+    if (ctx && buffer) {
+      if (ctx.state === "suspended") {
+        ctx.resume().catch(() => {});
+      }
+      try {
+        const source = ctx.createBufferSource();
+        const gainNode = ctx.createGain();
+        source.buffer = buffer;
+        gainNode.gain.value = currentVolume;
+
+        source.connect(gainNode);
+        gainNode.connect(ctx.destination);
+        source.start(0);
+        return;
+      } catch (err) {
+        console.warn("Ошибка воспроизведения Web Audio API:", err);
+      }
+    }
+
+    // Резервный путь
+    if (fallbackAudioRef.current) {
+      fallbackAudioRef.current.volume = currentVolume;
+      fallbackAudioRef.current.currentTime = 0;
+      fallbackAudioRef.current.play().catch((err) => {
         console.warn("Автовоспроизведение звука заблокировано браузером:", err);
       });
     }
@@ -107,15 +196,49 @@ const LoopWorkoutPage: React.FC = () => {
   };
 
   const handleVolumeChange = (value: number) => {
+    unlockAudioContext();
     const clamped = Math.min(1, Math.max(0, Number(value.toFixed(2))));
-    if (audioRef.current) {
-      audioRef.current.volume = clamped;
+    if (fallbackAudioRef.current) {
+      fallbackAudioRef.current.volume = clamped;
     }
     saveToLocalStorage({
       ...config,
       soundVolume: clamped,
     });
   };
+
+  // Активный стартовый ID (если удалили выбранное — берем первое)
+  const effectiveStartId = useMemo(() => {
+    if (config.exercises.some((e) => e.id === config.startExerciseId)) {
+      return config.startExerciseId;
+    }
+    return config.exercises[0]?.id;
+  }, [config.exercises, config.startExerciseId]);
+
+  // Построение револьверного порядка упражнений
+  const buildRevolverExercises = (): WorkoutExerciseItem[] => {
+    if (config.exercises.length === 0) return [];
+    const startIdx = config.exercises.findIndex((e) => e.id === effectiveStartId);
+    if (startIdx <= 0) return [...config.exercises];
+    return [
+      ...config.exercises.slice(startIdx),
+      ...config.exercises.slice(0, startIdx),
+    ];
+  };
+
+  // Подсчет общей длительности тренировки в секундах
+  const totalWorkoutSeconds = useMemo(() => {
+    const rounds = Math.max(1, Number(config.roundsCount) || 1);
+    const prep = Math.max(0, Number(config.prepareSec) || 0);
+    const roundRest = Math.max(0, Number(config.restBetweenRoundsSec) || 0);
+
+    const oneRoundSeconds = config.exercises.reduce((acc, ex) => {
+      return acc + (Number(ex.workSec) || 0) + (Number(ex.restSec) || 0);
+    }, 0);
+
+    const totalRoundRests = rounds > 1 ? (rounds - 1) * roundRest : 0;
+    return prep + oneRoundSeconds * rounds + totalRoundRests;
+  }, [config]);
 
   // Запуск звука за 3 секунды до конца текущей фазы
   useEffect(() => {
@@ -143,14 +266,14 @@ const LoopWorkoutPage: React.FC = () => {
     return () => {
       if (timerRef.current) clearInterval(timerRef.current);
     };
-  }, [phase, isPaused, currentRound, currentExerciseIndex, config]);
+  }, [phase, isPaused, currentRound, currentExerciseIndex, config, activeExercises]);
 
   const handlePhaseTransition = () => {
-    const currentEx = config.exercises[currentExerciseIndex];
+    const currentEx = activeExercises[currentExerciseIndex];
 
     if (phase === "prepare") {
       setPhase("work");
-      setSecondsLeft(Number(config.exercises[0]?.workSec) || 40);
+      setSecondsLeft(Number(activeExercises[0]?.workSec) || 40);
     } else if (phase === "work") {
       const rest = Number(currentEx?.restSec) || 0;
       if (rest > 0) {
@@ -165,19 +288,19 @@ const LoopWorkoutPage: React.FC = () => {
       setCurrentRound((r) => r + 1);
       setCurrentExerciseIndex(0);
       setPhase("work");
-      setSecondsLeft(Number(config.exercises[0]?.workSec) || 40);
+      setSecondsLeft(Number(activeExercises[0]?.workSec) || 40);
     }
   };
 
   const advanceToNextExerciseOrRound = () => {
-    const isLastExercise = currentExerciseIndex >= config.exercises.length - 1;
+    const isLastExercise = currentExerciseIndex >= activeExercises.length - 1;
     const isLastRound = currentRound >= Number(config.roundsCount);
 
     if (!isLastExercise) {
       const nextIndex = currentExerciseIndex + 1;
       setCurrentExerciseIndex(nextIndex);
       setPhase("work");
-      setSecondsLeft(Number(config.exercises[nextIndex].workSec) || 40);
+      setSecondsLeft(Number(activeExercises[nextIndex].workSec) || 40);
     } else {
       if (!isLastRound) {
         setPhase("round_rest");
@@ -200,6 +323,12 @@ const LoopWorkoutPage: React.FC = () => {
       return;
     }
 
+    // Разблокируем AudioContext по клику пользователя, чтобы на мобильном звук сработал без задержек
+    unlockAudioContext();
+
+    const rotatedExercises = buildRevolverExercises();
+    setActiveExercises(rotatedExercises);
+
     setCurrentRound(1);
     setCurrentExerciseIndex(0);
     setIsPaused(false);
@@ -210,7 +339,7 @@ const LoopWorkoutPage: React.FC = () => {
       setSecondsLeft(prep);
     } else {
       setPhase("work");
-      setSecondsLeft(Number(config.exercises[0].workSec) || 40);
+      setSecondsLeft(Number(rotatedExercises[0].workSec) || 40);
     }
   };
 
@@ -221,22 +350,41 @@ const LoopWorkoutPage: React.FC = () => {
     setIsPaused(false);
   };
 
+  const handleSelectStartExercise = (id: string) => {
+    saveToLocalStorage({
+      ...config,
+      startExerciseId: id,
+    });
+  };
+
   const handleAddExercise = () => {
+    const newId = `ex_${Date.now()}`;
     const updated = [
       ...config.exercises,
       {
-        id: `ex_${Date.now()}`,
+        id: newId,
         name: `Упражнение ${config.exercises.length + 1}`,
         workSec: 40,
         restSec: 20,
       },
     ];
-    saveToLocalStorage({ ...config, exercises: updated });
+    saveToLocalStorage({
+      ...config,
+      exercises: updated,
+      startExerciseId: config.startExerciseId || newId,
+    });
   };
 
   const handleRemoveExercise = (id: string) => {
     const updated = config.exercises.filter((e) => e.id !== id);
-    saveToLocalStorage({ ...config, exercises: updated });
+    const nextStartId =
+      config.startExerciseId === id ? updated[0]?.id : config.startExerciseId;
+
+    saveToLocalStorage({
+      ...config,
+      exercises: updated,
+      startExerciseId: nextStartId,
+    });
   };
 
   const parseSafeInt = (val: string, fallback: number = 0): number => {
@@ -328,7 +476,7 @@ const LoopWorkoutPage: React.FC = () => {
     </div>
   );
 
-  const currentExercise = config.exercises[currentExerciseIndex];
+  const currentExercise = activeExercises[currentExerciseIndex];
 
   // --------------------------------------------------------------------------
   // ЭКРАН 1: РАННЕР (ГИГАНТСКИЙ ШРИФТ ДЛЯ ПРОСМОТРА С 5 МЕТРОВ)
@@ -337,13 +485,13 @@ const LoopWorkoutPage: React.FC = () => {
     let phaseBadge = "ПОДГОТОВКА";
     let phaseColor = "#f0932b";
     let bigExerciseTitle = "ГОТОВНОСТЬ К СТАРТУ";
-    let nextInfo = config.exercises[0]?.name ? `Первое: ${config.exercises[0].name}` : "";
+    let nextInfo = activeExercises[0]?.name ? `Первое: ${activeExercises[0].name}` : "";
 
     if (phase === "work") {
       phaseBadge = "РАБОТА // ВЫЖИМАЙ";
       phaseColor = "#00ff15";
       bigExerciseTitle = currentExercise?.name || "Упражнение";
-      const nextEx = config.exercises[currentExerciseIndex + 1];
+      const nextEx = activeExercises[currentExerciseIndex + 1];
       nextInfo = nextEx
         ? `Дальше: ${nextEx.name}`
         : currentRound < config.roundsCount
@@ -352,7 +500,7 @@ const LoopWorkoutPage: React.FC = () => {
     } else if (phase === "rest") {
       phaseBadge = "ПЕРЕДЫШКА";
       phaseColor = "#3498db";
-      const nextEx = config.exercises[currentExerciseIndex + 1];
+      const nextEx = activeExercises[currentExerciseIndex + 1];
       bigExerciseTitle = nextEx ? `ДАЛЬШЕ: ${nextEx.name}` : "КОНЕЦ КРУГА";
       nextInfo = `Восстанови дыхание перед ${nextEx ? nextEx.name : "отдыхом"}`;
     } else if (phase === "round_rest") {
@@ -411,7 +559,7 @@ const LoopWorkoutPage: React.FC = () => {
                 color: "#888",
               }}
             >
-              ({currentExerciseIndex + 1}/{config.exercises.length})
+              ({currentExerciseIndex + 1}/{activeExercises.length})
             </span>
           </div>
 
@@ -536,7 +684,10 @@ const LoopWorkoutPage: React.FC = () => {
           {phase !== "finished" ? (
             <>
               <button
-                onClick={() => setIsPaused(!isPaused)}
+                onClick={() => {
+                  unlockAudioContext();
+                  setIsPaused(!isPaused);
+                }}
                 style={{
                   backgroundColor: isPaused ? "#00ff15" : "#1a1f2c",
                   color: isPaused ? "#000" : "#fff",
@@ -554,7 +705,10 @@ const LoopWorkoutPage: React.FC = () => {
               </button>
 
               <button
-                onClick={handlePhaseTransition}
+                onClick={() => {
+                  unlockAudioContext();
+                  handlePhaseTransition();
+                }}
                 style={{
                   backgroundColor: "#161b22",
                   border: "2px solid #475569",
@@ -597,6 +751,10 @@ const LoopWorkoutPage: React.FC = () => {
   // --------------------------------------------------------------------------
   // ЭКРАН 2: АДАПТИВНЫЙ РЕДАКТОР (ТАКЖЕ С УВЕЛИЧЕННЫМИ ШРИФТАМИ)
   // --------------------------------------------------------------------------
+  const isOverOneHour = totalWorkoutSeconds > 3600;
+  const startExerciseName =
+    config.exercises.find((e) => e.id === effectiveStartId)?.name || config.exercises[0]?.name;
+
   return (
     <div
       style={{
@@ -634,12 +792,28 @@ const LoopWorkoutPage: React.FC = () => {
           gap: "10px",
         }}
       >
-        <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: "12px", flexWrap: "wrap" }}>
           <Link to="/" style={{ color: "#666", textDecoration: "none", fontSize: "16px" }}>
             &larr; ДАШБОРД
           </Link>
           <span style={{ color: "#00ff15", fontWeight: "900", fontSize: "18px" }}>
             LOOP ТРЕНИРОВКА
+          </span>
+
+          {/* ОБЩАЯ ПРОДОЛЖИТЕЛЬНОСТЬ ТРЕНИРОВКИ */}
+          <span
+            style={{
+              backgroundColor: isOverOneHour ? "#2a1a08" : "#0e1f14",
+              border: `1px solid ${isOverOneHour ? "#f0932b" : "#00ff1566"}`,
+              color: isOverOneHour ? "#f0932b" : "#00ff15",
+              padding: "4px 10px",
+              borderRadius: "4px",
+              fontSize: "14px",
+              fontWeight: "bold",
+            }}
+            title="Общая длительность всей тренировки (с учетом подготовки и отдыха)"
+          >
+            ⏱ ИТОГО: {formatDuration(totalWorkoutSeconds)}
           </span>
         </div>
 
@@ -836,6 +1010,14 @@ const LoopWorkoutPage: React.FC = () => {
             </div>
           </div>
 
+          {/* Индикатор револьверного старта */}
+          {startExerciseName && (
+            <div style={{ width: "100%", fontSize: "13px", color: "#94a3b8" }}>
+              🎯 Точка входа в круг (револьвер):{" "}
+              <span style={{ color: "#00ff15", fontWeight: "bold" }}>{startExerciseName}</span>
+            </div>
+          )}
+
           <div style={{ display: "flex", gap: "10px", width: "100%", justifyContent: "space-between" }}>
             <button
               onClick={handleAddExercise}
@@ -882,7 +1064,7 @@ const LoopWorkoutPage: React.FC = () => {
         <div
           style={{
             display: "grid",
-            gridTemplateColumns: "30px 1fr 68px 68px 28px",
+            gridTemplateColumns: "26px 30px 1fr 68px 68px 28px",
             alignItems: "center",
             gap: "8px",
             padding: "6px 10px",
@@ -891,6 +1073,7 @@ const LoopWorkoutPage: React.FC = () => {
             fontWeight: "bold",
           }}
         >
+          <span title="Выбрать стартовое упражнение круга">1-Й</span>
           <span>#</span>
           <span>УПРАЖНЕНИЕ</span>
           <span style={{ textAlign: "center", color: "#00ff15" }}>УСИЛИЕ</span>
@@ -900,109 +1083,134 @@ const LoopWorkoutPage: React.FC = () => {
 
         {/* Список строк упражнений */}
         <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
-          {config.exercises.map((exercise, index) => (
-            <div
-              key={exercise.id}
-              style={{
-                backgroundColor: "#0d0f14",
-                border: "1px solid #1c2230",
-                borderRadius: "4px",
-                padding: "6px 10px",
-                display: "grid",
-                gridTemplateColumns: "30px 1fr 68px 68px 28px",
-                alignItems: "center",
-                gap: "8px",
-              }}
-            >
-              <span style={{ fontSize: "15px", color: "#555", fontWeight: "bold" }}>
-                {index + 1}
-              </span>
+          {config.exercises.map((exercise, index) => {
+            const isStartExercise = exercise.id === effectiveStartId;
 
-              <input
-                type="text"
-                value={exercise.name}
-                placeholder="Упражнение..."
-                onChange={(e) => handleExerciseChange(exercise.id, "name", e.target.value)}
+            return (
+              <div
+                key={exercise.id}
                 style={{
-                  backgroundColor: "transparent",
-                  border: "none",
-                  borderBottom: "1px solid #222",
-                  color: "#fff",
-                  padding: "6px 4px",
-                  fontFamily: "monospace",
-                  fontSize: "15px",
-                  fontWeight: "bold",
-                  width: "100%",
-                  boxSizing: "border-box",
-                  outline: "none",
-                }}
-              />
-
-              {/* УСИЛИЕ */}
-              <input
-                type="number"
-                inputMode="numeric"
-                pattern="[0-9]*"
-                min={1}
-                value={exercise.workSec || ""}
-                onChange={(e) => handleExerciseChange(exercise.id, "workSec", e.target.value)}
-                style={{
-                  backgroundColor: "#141722",
-                  border: `1px solid ${exercise.workSec > 0 ? "#00ff1544" : "#ff4d4d"}`,
-                  color: exercise.workSec > 0 ? "#00ff15" : "#ff4d4d",
-                  padding: "8px 2px",
+                  backgroundColor: isStartExercise ? "#0f1914" : "#0d0f14",
+                  border: `1px solid ${isStartExercise ? "#00ff1588" : "#1c2230"}`,
                   borderRadius: "4px",
-                  fontFamily: "monospace",
-                  fontSize: "15px",
-                  fontWeight: "bold",
-                  textAlign: "center",
-                  width: "100%",
-                  boxSizing: "border-box",
+                  padding: "6px 10px",
+                  display: "grid",
+                  gridTemplateColumns: "26px 30px 1fr 68px 68px 28px",
+                  alignItems: "center",
+                  gap: "8px",
                 }}
-                title="Усилие (сек)"
-              />
-
-              {/* ОТДЫХ */}
-              <input
-                type="number"
-                inputMode="numeric"
-                pattern="[0-9]*"
-                min={0}
-                value={exercise.restSec ?? ""}
-                onChange={(e) => handleExerciseChange(exercise.id, "restSec", e.target.value)}
-                style={{
-                  backgroundColor: "#141722",
-                  border: "1px solid #3498db44",
-                  color: "#3498db",
-                  padding: "8px 2px",
-                  borderRadius: "4px",
-                  fontFamily: "monospace",
-                  fontSize: "15px",
-                  fontWeight: "bold",
-                  textAlign: "center",
-                  width: "100%",
-                  boxSizing: "border-box",
-                }}
-                title="Отдых (сек)"
-              />
-
-              <button
-                onClick={() => handleRemoveExercise(exercise.id)}
-                style={{
-                  background: "none",
-                  border: "none",
-                  color: "#555",
-                  fontSize: "18px",
-                  cursor: "pointer",
-                  padding: 0,
-                  textAlign: "center",
-                }}
-                title="Удалить"
               >
-                &times;
-              </button>
-            </div>
-          ))}
+                {/* Чекбокс стартового упражнения (метод револьвера) */}
+                <input
+                  type="checkbox"
+                  checked={isStartExercise}
+                  onChange={() => handleSelectStartExercise(exercise.id)}
+                  title="Начать круг с этого упражнения"
+                  style={{
+                    width: "18px",
+                    height: "18px",
+                    accentColor: "#00ff15",
+                    cursor: "pointer",
+                    margin: 0,
+                  }}
+                />
+
+                <span
+                  style={{
+                    fontSize: "15px",
+                    color: isStartExercise ? "#00ff15" : "#555",
+                    fontWeight: "bold",
+                  }}
+                >
+                  {index + 1}
+                </span>
+
+                <input
+                  type="text"
+                  value={exercise.name}
+                  placeholder="Упражнение..."
+                  onChange={(e) => handleExerciseChange(exercise.id, "name", e.target.value)}
+                  style={{
+                    backgroundColor: "transparent",
+                    border: "none",
+                    borderBottom: "1px solid #222",
+                    color: "#fff",
+                    padding: "6px 4px",
+                    fontFamily: "monospace",
+                    fontSize: "15px",
+                    fontWeight: "bold",
+                    width: "100%",
+                    boxSizing: "border-box",
+                    outline: "none",
+                  }}
+                />
+
+                {/* УСИЛИЕ */}
+                <input
+                  type="number"
+                  inputMode="numeric"
+                  pattern="[0-9]*"
+                  min={1}
+                  value={exercise.workSec || ""}
+                  onChange={(e) => handleExerciseChange(exercise.id, "workSec", e.target.value)}
+                  style={{
+                    backgroundColor: "#141722",
+                    border: `1px solid ${exercise.workSec > 0 ? "#00ff1544" : "#ff4d4d"}`,
+                    color: exercise.workSec > 0 ? "#00ff15" : "#ff4d4d",
+                    padding: "8px 2px",
+                    borderRadius: "4px",
+                    fontFamily: "monospace",
+                    fontSize: "15px",
+                    fontWeight: "bold",
+                    textAlign: "center",
+                    width: "100%",
+                    boxSizing: "border-box",
+                  }}
+                  title="Усилие (сек)"
+                />
+
+                {/* ОТДЫХ */}
+                <input
+                  type="number"
+                  inputMode="numeric"
+                  pattern="[0-9]*"
+                  min={0}
+                  value={exercise.restSec ?? ""}
+                  onChange={(e) => handleExerciseChange(exercise.id, "restSec", e.target.value)}
+                  style={{
+                    backgroundColor: "#141722",
+                    border: "1px solid #3498db44",
+                    color: "#3498db",
+                    padding: "8px 2px",
+                    borderRadius: "4px",
+                    fontFamily: "monospace",
+                    fontSize: "15px",
+                    fontWeight: "bold",
+                    textAlign: "center",
+                    width: "100%",
+                    boxSizing: "border-box",
+                  }}
+                  title="Отдых (сек)"
+                />
+
+                <button
+                  onClick={() => handleRemoveExercise(exercise.id)}
+                  style={{
+                    background: "none",
+                    border: "none",
+                    color: "#555",
+                    fontSize: "18px",
+                    cursor: "pointer",
+                    padding: 0,
+                    textAlign: "center",
+                  }}
+                  title="Удалить"
+                >
+                  &times;
+                </button>
+              </div>
+            );
+          })}
         </div>
       </div>
     </div>
@@ -1010,3 +1218,4 @@ const LoopWorkoutPage: React.FC = () => {
 };
 
 export default LoopWorkoutPage;
+
